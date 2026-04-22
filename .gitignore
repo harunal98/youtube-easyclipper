@@ -1,0 +1,6 @@
+.env
+*.mp4
+*.patch
+*.log
+temp_clips/
+__pycache__/

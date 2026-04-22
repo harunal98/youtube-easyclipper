@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, render_template
 import yt_dlp
 import subprocess
 import os
@@ -35,7 +35,7 @@ tasks = {}
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 if not GEMINI_API_KEY:
     print("WARNING: GEMINI_API_KEY not set. AI analysis will fail.")
-    print("Set it with: export GEMINI_API_KEY=AIzaSyAiobgxFM15NUa3fvU9gTPa0NAF6ZVN0fY")
+    print("Set it with: export GEMINI_API_KEY=YOUR_GEMINI_API_KEY")
 else:
     genai.configure(api_key=GEMINI_API_KEY)
 
@@ -50,6 +50,10 @@ def validate_url(url: str) -> bool:
         return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
     except Exception:
         return False
+
+@app.route('/')
+def index():
+    return render_template('index.html')
 
 @app.route('/api/health', methods=['GET'])
 def health_check():
@@ -448,13 +452,13 @@ def prepare_video_task(job_id, video_url, start_time, end_time, resolution):
 
         # Ask Gemini for word-level timestamps in JSON
         transcription_prompt = """
-        Transkripsikan audio ini kata demi kata dengan timestamp mulai dan selesai untuk setiap kata.
-        Kembalikan dalam format JSON murni (array of objects) seperti ini:
+        Transcribe this audio word by word with start and end timestamps for each word.
+        Return in pure JSON format (array of objects) like this:
         [
-          {"word": "Halo", "start": 0.5, "end": 0.8},
-          {"word": "teman-teman", "start": 0.9, "end": 1.5}
+          {"word": "Hello", "start": 0.5, "end": 0.8},
+          {"word": "friends", "start": 0.9, "end": 1.5}
         ]
-        PENTING: Jangan berikan teks lain selain JSON array. Jika audio panjang, berikan transkrip lengkapnya.
+        IMPORTANT: Do not provide any other text besides the JSON array. If the audio is long, provide the full transcript.
         """
         
         response = llm_model.generate_content([audio_file, transcription_prompt])
@@ -632,6 +636,54 @@ def render_clip():
 # =====================================================================
 # 4. STATUS & DOWNLOAD API
 # =====================================================================
+@app.route('/api/clip', methods=['POST'])
+def direct_clip():
+    data = request.json
+    if not data:
+        return jsonify({"error": "Request body is required"}), 400
+
+    video_url = data.get('url')
+    start_time = data.get('start')
+    end_time = data.get('end')
+
+    if not video_url or not validate_url(video_url):
+        return jsonify({"error": "A valid video URL is required"}), 400
+    if start_time is None or end_time is None:
+        return jsonify({"error": "Start and end times are required"}), 400
+    if float(end_time) <= float(start_time):
+        return jsonify({"error": "End time must be greater than start time"}), 400
+    if float(end_time) - float(start_time) > 600:
+        return jsonify({"error": "Maximum clip duration is 10 minutes"}), 400
+
+    job_id = uuid.uuid4().hex[:8]
+    raw_path = os.path.join(OUTPUT_DIR, f"clip_{job_id}.mp4")
+
+    try:
+        format_query = 'best[ext=mp4][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]/best'
+        ydl_opts = {
+            'format': format_query,
+            'outtmpl': raw_path,
+            'source_address': '0.0.0.0',
+            'socket_timeout': 60,
+            'retries': 3,
+            'download_ranges': yt_dlp.utils.download_range_func(None, [(float(start_time), float(end_time))]),
+            'force_keyframes_at_cuts': True,
+        }
+
+        print(f"Downloading clip for direct API: {start_time} to {end_time}...")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([video_url])
+
+        if not os.path.exists(raw_path):
+            return jsonify({"error": "Failed to download video segment."}), 500
+
+        return send_file(raw_path, as_attachment=True, download_name=f"clip_{job_id}.mp4")
+
+    except Exception as e:
+        print("Error in /api/clip:")
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/api/status/<job_id>', methods=['GET'])
 def check_status(job_id):
     task = tasks.get(job_id)
